@@ -10,19 +10,41 @@ import urllib.request
 from curl_cffi import requests as cffi_requests
 
 
+# 持续维护可用的来源：纯文本源 + 结构化源里「只用 HTTP + 正则/JSON 就能解析」的那些。
+# 明确排除的三类（2026-12-12 体检结论）：
+#   - proxynova：IP 藏在 JS 里，必须起 Node 进程解码（维护路径的既定约束是不调 Node）；
+#   - checkerproxy：接口 410 Gone，源已下线；
+#   - freeproxy：页面结构变了，解析器返回 0 条（保留在 all 模式，维护路径跳过）。
+MAINTENANCE_EXCLUDED_SOURCE_IDS = ("proxynova", "checkerproxy", "freeproxy")
+
+
+def maintenance_sources():
+    """持续维护轮转的来源列表（稳定顺序，供 source_index 映射）。
+
+    顺序必须稳定：维护状态里的 source_index 是按这个列表的位置解释的。
+    """
+    return [
+        s for s in PROXY_SOURCES
+        if s.get("parser") == "plain" or s["id"] not in MAINTENANCE_EXCLUDED_SOURCE_IDS
+    ]
+
+
 def maintenance_source_ids():
     """稳定来源标识；维护队列按标识保存，不依赖列表位置持久化。"""
-    return [s["id"] for s in PROXY_SOURCES if s.get("parser") == "plain"]
+    return [s["id"] for s in maintenance_sources()]
 
 
 def fetch_maintenance_source(source_index, stop_event):
-    """持续维护首版轮转纯文本源；字节、耗时和候选数都有上限。
+    """持续维护轮转：纯文本源走流式读取，结构化源复用各自的解析器。
 
-    不改变旧模式 all 的来源集合；不为抓取调用浏览器、Node 或未知脚本。
+    不改变旧模式 all 的来源集合；**不为抓取调用浏览器、Node 或未知脚本**（所以
+    proxynova 被排除在维护轮转之外，只在 all 模式里用）。
     超限明确报错而不是永久截取来源头部。最多 50000 候选持久化后逐批消费。
     """
-    sources = [s for s in PROXY_SOURCES if s.get("parser") == "plain"]
+    sources = maintenance_sources()
     source = sources[source_index % len(sources)]
+    if source.get("parser") != "plain":
+        return _fetch_structured_for_maintenance(source, stop_event)
     deadline = time.monotonic() + 20
     chunks, size = [], 0
     request = urllib.request.Request(source["url"], headers={"User-Agent": "PRX-maintenance"})
@@ -632,6 +654,36 @@ def _fetch_my_proxy(url, limit):
     if not proxies:
         return [], "未找到代理数据"
     return proxies, None
+
+
+def _fetch_structured_for_maintenance(source, stop_event, limit=5000):
+    """维护轮转里抓一个结构化源：复用 all 模式已有的解析器，再加维护路径的硬约束。
+
+    与纯文本路径的分工：纯文本是「流式读 + 正则抽」，能精确卡 4MiB/20s；
+    结构化源必须先拿到整段 body 才能解析（JSON 要 json.loads、HTML 要跨行正则），
+    所以这里换成**候选数 + 调用次数**两个上限，外加复用各解析器自带的 20s 超时。
+
+    仍然不调用 Node/浏览器：proxynova 这类被 maintenance_sources() 直接排除在外。
+    """
+    if stop_event.is_set():
+        return [], "cancelled"
+    proxies, err = _fetch_source(source, limit)
+    if stop_event.is_set():
+        return [], "cancelled"
+    if err:
+        raise RuntimeError(err)
+    out, seen = [], set()
+    for item in proxies:
+        # 结构化解析器返回 dict；这里统一收敛成代理串，与纯文本路径同形。
+        value = item.get("proxy") if isinstance(item, dict) else item
+        value = str(value or "").strip()
+        if not value or value in seen:
+            continue
+        seen.add(value)
+        out.append(value)
+        if len(out) > 50000:
+            raise RuntimeError("来源超过 50000 候选限额")
+    return out, source["id"]
 
 
 def _fetch_source(source, limit):

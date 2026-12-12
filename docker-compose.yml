@@ -40,6 +40,13 @@ services:
       CHECK_ROUNDS: "${CHECK_ROUNDS:-2}"
       MAX_CONCURRENT: "${MAX_CONCURRENT:-30}"
 
+      # --- 代理探测的地址族（v6.7.7）---
+      # 白名单同样要透传，否则 .env 里的回滚开关在容器内静默无效。
+      # 默认 4＝强制 IPv4：socks 代理普遍不支持 IPv6 目标，而 curl 本地解析会优先取 AAAA，
+      # 导致健康线路被记成「SOCKS握手失败」（实测上行端点可达率 25%→46%）。
+      # 回滚：PROXY_IPRESOLVE=any。
+      PROXY_IPRESOLVE: "${PROXY_IPRESOLVE:-4}"
+
       # --- 上行吞吐测速（up_kbps）---
       # 前两行是方案 §8 回滚开关的透传点：下面的 environment 是白名单，缺了它们，
       # .env 里写 UPLINK_PROBE=0 在容器内**完全不生效**（只会静默继续测速、继续烧流量）。

@@ -210,6 +210,70 @@ class DiscoveryFairness(unittest.TestCase):
         self.assertEqual(self.checked, [item(1)['proxy']])
         self.assertEqual(self.visited, [])
 
+    def test_refresh_min_due_defers_small_backlog_to_discovery(self):
+        """v6.7.7 复测攒批：到期项不足 refresh_min_due、且发现有事可做时，让位给发现。"""
+        self.source_ids = ['one']
+        queued = [f'http://203.0.113.1:{p}' for p in range(8000, 8006)]
+        self.config['refresh_min_due'] = 30
+        self.config['discover_batch'] = 2
+        # now=2000s：last_checked_at 用毫秒，1000s 前 ⇒ 已到期(>900s) 但未超 2×区间(1800s)。
+        rows = [{'proxy': f'http://192.0.2.1:{p}', 'target_profile': 'generic',
+                 'last_checked_at': int((2000 - 1000) * 1000)} for p in range(10000, 10005)]
+        self.store.save(rows, 'replace', 0)
+        self.store.maintenance({'profile': 'generic', 'source_queues': {'one': queued}})
+        self.run_batch()
+        self.assertEqual(self.types, ['discover'], '只到 5 条到期（<30）且发现有待检时必须让位')
+        self.assertEqual(self.checked, queued[:2])
+
+    def test_refresh_min_due_runs_once_backlog_fills(self):
+        """攒够 refresh_min_due 后必须真的开复测批，而不是永久饿死。"""
+        self.config['refresh_min_due'] = 3
+        # 同上：1000s 前到期（未超 2×区间），攒到 4 条 ≥ 阈值 3 就应当开复测。
+        rows = [{'proxy': f'http://192.0.2.1:{p}', 'target_profile': 'generic',
+                 'last_checked_at': int((2000 - 1000) * 1000)} for p in range(10000, 10004)]
+        self.store.save(rows, 'replace', 0)
+        self.run_batch()
+        self.assertEqual(self.types, ['refresh'], '到期 4 条 ≥ 阈值 3，应当开复测批')
+        self.assertEqual(len(self.checked), 4)
+
+    def test_refresh_min_due_starvation_valve_forces_refresh(self):
+        """最老到期项超过 2×区间仍未复测时，即便不足阈值也必须复测（小仓库不会饿死）。"""
+        self.config['refresh_min_due'] = 100
+        # 区间压到 450s：now=2000、last_checked_at=1000 ⇒ 已等 1000s ≥ 2×450，触发 staleness 上限。
+        self.config['refresh_seconds'] = 450
+        self.store.save([item(1, last_checked_at=1000), item(2, last_checked_at=1000)],
+                        'replace', 0)
+        self.run_batch()
+        self.assertEqual(self.types, ['refresh'], '超过 2×区间必须强制复测，不能被攒批饿死')
+
+    def test_refresh_min_due_yields_when_discovery_is_empty(self):
+        """发现队列空时不要干等，直接开复测批。"""
+        self.source_ids = []
+        self.config['refresh_min_due'] = 100
+        self.store.save([item(1, last_checked_at=1000)], 'replace', 0)
+        self.run_batch()
+        self.assertEqual(self.types, ['refresh'], '发现无事可做时应立刻复测')
+        self.assertEqual(self.checked, [item(1)['proxy']])
+
+    def test_refresh_min_due_zero_keeps_legacy_behaviour(self):
+        """refresh_min_due=0（默认）必须与旧行为逐字一致。"""
+        self.config['refresh_min_due'] = 0
+        self.store.save([item(1, last_checked_at=1000)], 'replace', 0)
+        self.run_batch()
+        self.assertEqual(self.types, ['refresh'], '默认值必须保持「一有到期就占批」')
+
+    def test_maintenance_sources_cover_structured_sources(self):
+        """v6.7.7 维护轮转接入结构化源，且排除需 Node/已失效的三个。"""
+        import fetch_proxies
+        ids = fetch_proxies.maintenance_source_ids()
+        self.assertEqual(len(ids), len(fetch_proxies.maintenance_sources()))
+        self.assertIn('proxifly', ids)
+        self.assertIn('geonode', ids)
+        self.assertIn('spysme_socks', ids)
+        for excluded in ('proxynova', 'freeproxy', 'checkerproxy'):
+            self.assertNotIn(excluded, ids, f'{excluded} 不能进维护轮转')
+        self.assertEqual(len(ids), len(fetch_proxies.PROXY_SOURCES) - 3)
+
     def test_old_config_preserves_opt_in_and_detection_policy(self):
         cfg = server.normalize_auto_config({'enabled': False, 'detect_mode': 'skip', 'refresh_share': 7})
         self.assertFalse(cfg['enabled'])

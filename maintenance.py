@@ -372,6 +372,28 @@ def choose_batch(snapshot, state, config, now):
     streak = state.get("refresh_streak", 0)
     sparse = len(untried) <= min(10, config["refresh_batch"] // 4)
     within_time = state.get("refresh_spent_seconds", 0) < config.get("refresh_budget_seconds", 120)
+    # ── 复测攒批（v6.7.7）──────────────────────────────────────────────────
+    # 批次的墙钟**不由条数决定**：200 条与 12 条都在同一条单线硬超时（≤138s）的量级上，
+    # 因为 200 并发下每条只等自己那一份。所以「用一整个批次去测 12 条到期项」几乎是把
+    # 一个满批的机时白扔一半以上。
+    # 2026-12-12 生产实测（仓库 45–53 条、refresh_seconds=900）：复测 338 批/天，
+    # 平均每批只 12 条却占 9.6h 墙钟（47% 维护机时），只换来 10.5% 的检测条数。
+    #
+    # 规则：到期项不足 refresh_min_due 时先让位给发现，攒够了再一批打完；
+    # 两个安全阀保证不会把复测饿死——
+    #   ① 最老到期项超过 2×区间还没复测（staleness 上限，防止小仓库永远攒不够）；
+    #   ② 发现队列空了（没有别的事可做，闲着不如复测）。
+    # refresh_min_due=0（默认）保持旧行为，配置打开后才生效。
+    min_due = max(0, int(config.get("refresh_min_due", 0) or 0))
+    if min_due > 0:
+        oldest_due_age = (now - due[0]["last_checked_at"] / 1000) if due else 0
+        starved = bool(due) and oldest_due_age >= interval * 2
+        idle = info["discovery_pending"] == 0
+        if len(untried) < min_due and not starved and not idle:
+            state["refresh_streak"] = 0
+            state["refresh_spent_seconds"] = 0
+            info["refresh_deferred"] = len(untried)
+            return "discover", [], info
     if untried and streak < config["refresh_share"] and within_time and not (streak and sparse):
         selected = [i["proxy"] for i in untried[:config["refresh_batch"]]]
         for p in selected:

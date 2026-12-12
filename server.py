@@ -807,6 +807,9 @@ def default_auto_config():
         "publish_seconds": 10,
         "refresh_share": 4,
         "refresh_budget_seconds": 120,
+        # 复测攒批（v6.7.7）：到期项不足这个数就先让位给发现，攒够再一批打完。
+        # 0 = 旧行为（一有到期项就占批）。生产实测这个值是机时浪费的主因，见 maintenance.choose_batch。
+        "refresh_min_due": 0,
         "schedule_type": "interval",
         "interval_hours": 6,
         "daily_time": "03:00",
@@ -869,7 +872,8 @@ def normalize_auto_config(config):
             ("refresh_seconds", 30, 86400), ("refresh_batch", 1, 100), ("discover_batch", 1, 200),
             # 下限跟着轮数走：预算低于单条硬超时，批次必然被「到点收尾」砍掉（见 min_batch_seconds）。
             ("batch_seconds", min_batch_seconds(), 600), ("publish_count", 1, 200), ("publish_seconds", 1, 60),
-            ("refresh_share", 1, 20), ("refresh_budget_seconds", 1, 600))},
+            ("refresh_share", 1, 20), ("refresh_budget_seconds", 1, 600),
+            ("refresh_min_due", 0, 100))},
         "schedule_type": schedule_type,
         "interval_hours": interval_hours,
         "daily_time": normalize_daily_time(merged.get("daily_time")),

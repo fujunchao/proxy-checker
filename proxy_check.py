@@ -23,6 +23,7 @@ from typing import (
 )
 
 from curl_cffi import requests as cffi_requests
+from curl_cffi.const import CurlIpResolve, CurlOpt
 
 
 DEFAULT_TARGET_CHAT = "https://chat.openai.com/"
@@ -56,6 +57,28 @@ def _env_int(name: str, default: int) -> int:
         return int(text)
     except ValueError:
         return default
+
+
+# ── 地址族：代理探测默认强制 IPv4 ────────────────────────────────────────────
+# 免费代理池几乎全是 IPv4 落地，而 curl 在 socks5:// 模式下**本地解析**目标域名后会优先
+# 取 AAAA 记录，再让代理去 CONNECT 一个 IPv6 字面量——绝大多数 socks5/socks4 代理不支持
+# IPv6 目标，于是回 SOCKS 错误码（curl 97）。这跟「线路好坏」毫无关系，却会被记成
+# "SOCKS握手失败"，直接把一条健康线路判死：
+#   2026-12-12 生产核查（52 条仓库线路、每种组合 2 次尝试，交错执行抵消抖动）：
+#     speed.cloudflare.com/__up  默认 25% 成功 → 强制 IPv4 46%
+#     api.z.ai/                  默认 24% 成功 → 强制 IPv4 55%
+#     zcode.z.ai/.../configs     默认 56% 成功 → 强制 IPv4 51%（只有 IPv4 记录，差异是噪声）
+# 最要紧的是上行测速：它原本只有 19/53 条线路能拿到读数，其余 21 条写 "SOCKS握手失败"，
+# 于是订阅侧 ?up_min=85 把它们全部当成「没测过」丢掉——这不是线路的问题，是仪器的问题。
+#
+# 取值：4（默认，强制 IPv4）/ 6（强制 IPv6）/ any（不干预，回滚开关）。
+PROXY_IPRESOLVE = str(os.environ.get("PROXY_IPRESOLVE", "4")).strip().lower()
+# curl_cffi 的选项要现算成 dict 传进去；any/非法值一律给空 dict（等价旧行为）。
+PROXY_CURL_OPTIONS: Dict[object, object] = {}
+if PROXY_IPRESOLVE == "4":
+    PROXY_CURL_OPTIONS = {CurlOpt.IPRESOLVE: CurlIpResolve.V4}
+elif PROXY_IPRESOLVE == "6":
+    PROXY_CURL_OPTIONS = {CurlOpt.IPRESOLVE: CurlIpResolve.V6}
 
 
 # ── 上行吞吐探测（up_kbps）─────────────────────────────────────────────────
@@ -533,6 +556,8 @@ class ProxyCheckEngine:
         async with cffi_requests.AsyncSession(
             max_clients=max_concurrent,
             impersonate=self.config.impersonate,
+            # 会话级强制 IPv4：见 PROXY_CURL_OPTIONS 的注释（socks 代理普遍不支持 IPv6 目标）。
+            curl_options=dict(PROXY_CURL_OPTIONS),
         ) as session:
             # 宿主直连基线在**批次开始前**测完：它是「仪器标定」，不该占用任何一条线路的硬超时
             # （v6.7.1 是惰性测在第一条线路里，3 × 20s 会把合法路径顶到 155s > 138s 被掐）。
@@ -860,7 +885,18 @@ class ProxyCheckEngine:
             result.up_kbps = None
             # 有异常原因时优先报异常（「连接超时」比「样本不足」有用得多）。
             result.up_error = error or rate_error or "unknown"
-            detail["reason"] = result.up_error
+            # 区分「仪器测不到」与「线路慢」（v6.7.7）：
+            # 一个字节都没写出去 + 连接层报错 ⇒ 是这条线路到测速端点的**可达性**问题，
+            # 不是吞吐读数。此前这类会被统一记成「SOCKS握手失败」，看起来像线路坏了，
+            # 实际多半是 curl 把目标解析成 IPv6 而代理不支持（已由 PROXY_CURL_OPTIONS 修掉）；
+            # 修完仍不可达的（代理屏蔽 cloudflare 等）也不该让使用者误以为线路只能跑 0。
+            if written == 0 and error:
+                detail["reason_kind"] = "endpoint_unreachable"
+                detail["reason"] = result.up_error
+                result.up_error = "测速端点不可达"
+            else:
+                detail["reason_kind"] = "rate_insufficient"
+                detail["reason"] = result.up_error
             if baseline_unavailable:
                 detail["baseline_unavailable"] = True
             result.checks_detail["uplink"] = detail
@@ -950,6 +986,7 @@ class ProxyCheckEngine:
                 proxies=dict(proxy),
                 timeout=budget,
                 impersonate=self.config.impersonate,
+                curl_options=dict(PROXY_CURL_OPTIONS),
                 headers={"Content-Type": "application/octet-stream"},
                 content=body(),
                 # 请求体是一次性生成器，不能重放；跟随跳转会在重发时抛 UnrewindableBodyError。
@@ -1401,7 +1438,10 @@ class ProxyCheckEngine:
         attempted, value = _baseline_snapshot()
         if attempted and _BASELINE_DONE.is_set():
             return value
-        async with cffi_requests.AsyncSession(impersonate=self.config.impersonate) as session:
+        async with cffi_requests.AsyncSession(
+            impersonate=self.config.impersonate,
+            curl_options=dict(PROXY_CURL_OPTIONS),
+        ) as session:
             baseline, _unavailable = await self._ensure_uplink_baseline_async(session, stop_event)
         return baseline
 
@@ -1629,6 +1669,7 @@ class ProxyCheckEngine:
                     proxies=dict(proxy),
                     timeout=self.config.detect_timeout,
                     impersonate=self.config.impersonate,
+                    curl_options=dict(PROXY_CURL_OPTIONS),
                 )
                 if int(getattr(response, "status_code", 0) or 0) == 200:
                     return _extract_ip_from_response(response) or ""
@@ -1640,6 +1681,7 @@ class ProxyCheckEngine:
                 proxies=dict(proxy),
                 timeout=self.config.detect_timeout,
                 impersonate=self.config.impersonate,
+                curl_options=dict(PROXY_CURL_OPTIONS),
             )
             if int(getattr(response, "status_code", 0) or 0) in PROTOCOL_FALLBACK_STATUS_CODES:
                 return ""
@@ -1712,6 +1754,7 @@ class ProxyCheckEngine:
                 timeout=timeout,
                 impersonate=self.config.impersonate,
                 allow_redirects=True,
+                curl_options=dict(PROXY_CURL_OPTIONS),
             )
             result.latency = round((time.time() - start) * 1000)
             return _apply_service_response(result, profile, response)
@@ -1810,6 +1853,7 @@ class ProxyCheckEngine:
                 proxies=dict(proxy),
                 timeout=timeout,
                 impersonate=self.config.impersonate,
+                curl_options=dict(PROXY_CURL_OPTIONS),
                 # 不跟随跳转：只判断第一跳能否到达边缘，同时避免为探测多打一跳请求。
                 allow_redirects=False,
             )
@@ -1867,6 +1911,7 @@ class ProxyCheckEngine:
                 proxies=dict(proxy),
                 timeout=timeout,
                 impersonate=self.config.impersonate,
+                curl_options=dict(PROXY_CURL_OPTIONS),
             )
             _apply_api_response(result, profile, response)
         except Exception as exc:
@@ -1914,6 +1959,7 @@ class ProxyCheckEngine:
                     proxies=dict(proxy),
                     timeout=6,
                     impersonate=self.config.impersonate,
+                    curl_options=dict(PROXY_CURL_OPTIONS),
                 )
                 if _apply_ip_response(result, response):
                     if result.ip:

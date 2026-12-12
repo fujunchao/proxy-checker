@@ -1651,7 +1651,7 @@ function renderAutoProgress(data){
     add('已发布仓库 '+value(state.repo_count)+' · 版本 '+value(state.repo_revision)+' · 最近发布 '+(state.last_published_at?esc(formatAutoTime(state.last_published_at/1000,tz)):'尚无发布'),true);
     add('本批提交: 新增 '+value(state.repo_added)+' / 更新 '+value(state.repo_updated)+' / 移除 '+value(state.repo_removed)+' / 冲突跳过 '+value(state.conflict_skipped),true);
     var batchSources=Array.isArray(state.source_current_ids)&&state.source_current_ids.length?state.source_current_ids.join('、'):state.source_current_id;
-    add('来源覆盖 '+value(state.source_supported_count)+'/'+value(state.source_total_count)+'（持续维护仅纯文本源） · 本批来源 '+esc(batchSources||'存量／等待中'),true);
+    add('来源覆盖 '+value(state.source_supported_count)+'/'+value(state.source_total_count)+'（结构化源需 HTTP 直取；需 Node/已下线的源仍在"全部来源"里） · 本批来源 '+esc(batchSources||'存量／等待中'),true);
     if(state.candidate_deduplicated!==undefined||state.candidate_filtered!==undefined||state.selection_seconds!==undefined){
       add('本批选批: 有效输入 '+value(state.total)+' · 过滤库存／历史 '+value(state.candidate_filtered)+' · 合并重复候选 '+value(state.candidate_deduplicated)+' · 选批（含抓取） '+value(state.selection_seconds)+' 秒',true);
     }
