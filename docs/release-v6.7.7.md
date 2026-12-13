@@ -61,3 +61,37 @@
 
 - 强制 IPv4 对「代理侧只提供 IPv6 出口」的极少数线路可能有副作用；当前池子全是 IPv4 落地，实测未见。
 - 结构化源在维护路径的长跑稳定性（首轮体检：proxifly 2.1s/5000 条、geonode 1.1s/500 条、hidemn 2.2s/64 条，均远低于 20s 期限）。
+
+## 发布验证记录
+
+- 发布源码提交：`e56d4f1afb115f75813c9dc9fa6a10ca5b0a9117`；标签 `v6.7.7`（annotated `be4564af3d5df811b3f68839b004db791ba5f809`）。
+- [发布工作流（docker）](https://github.com/fujunchao/proxy-checker/actions/runs/48987375987)：通过——tests（含 Docker 冒烟 isolated/fixed）与 `linux/amd64` + `linux/arm64` 构建、推送 GHCR 全部成功。
+- [main 分支测试](https://github.com/fujunchao/proxy-checker/actions/runs/48987371012)：通过。
+- 镜像：`ghcr.io/fujunchao/proxy-checker@sha256:0534f7e8e762f91def70a2abe4e67b60297797adeb469fb95251813fc3aba7bd`，`v6.7.7` 与 `latest` 为同一摘要。
+- 部署（2026-12-12 22:53–22:55 CST，1Panel compose 目录 `/opt/1panel/apps/local/proxy-checker`）：容器 healthy；compose 显式设置 `PROXY_IPRESOLVE=4`；`refresh_min_due=25` 经工作区自动配置下发（`normalize_auto_config` 归一后生效，旧存档无需迁移）。
+- 本次部署没有生成 deploy 前 compose 备份（只改镜像标签与新增开关、无数据迁移）；已补当前快照 `docker-compose.yml.bak_post_677_20261213_1025`，回滚 v6.7.6 只需把镜像标签换回 `v6.7.6` 后 `docker compose up -d`。
+
+### 部署后 11.4 小时实测（2026-12-12 22:56 → 2026-12-13 10:20 CST）
+
+| 指标 | 部署前（2026-12-12 白天） | 部署后 |
+| --- | --- | --- |
+| 仓库条数 | 45–53 | **131–133** |
+| 有 `up_kbps` 读数 | 36%（19/53） | **65%（85/131）** |
+| `up_error=SOCKS握手失败` | 21 条 | **0 条**（现存 `not_reachable` 39、`busy` 2、`连接超时` 2、`连接被重置` 3） |
+| 订阅导出（`?exclude_shared_ip=1&up_min=85`） | 12–17 条 | **83 条**（无过滤 131、仅排除共享 IP 129） |
+| 复测批 | 338 批/天、12–18 条/批、占维护墙钟约 47% | 77 批/11.4h（≈162 批/天）、**31.2 条/批**、占墙钟 **22%** |
+| 发现批 | — | 230 批/11.4h、200 条/批、占墙钟 78%（≈4030 条/小时） |
+| 复测批截断 | — | `truncated=True` **0/77** |
+| 仓库条目陈旧度 | — | 中位 604s、p90 1008s、max **1209s**（< 2×区间 1800s，攒批安全阀未触发） |
+| 攒批闸当前决策 | — | `due=29 ≥ min_due=25` → 开复测批；`retry_after` 为空 |
+
+结构化源已在轮转中实测取到候选：`spysme_http` 400、`spysme_socks` 400、`proxyscrape_socks5` 39、`geonode` 500、`my_proxy` 70、`hidemn` 64、`proxifly` 5000（2026-12-13 00:00–00:21 时段日志）；仓库规模翻倍主要来自新接入的结构化源。
+
+### 下游联动
+
+同一时段下游订阅（zcode2api-plus v2.15.3-go，导入间隔 15 分钟）44 轮：`added` 合计 **278 条**、均值 6.3、**零导入轮 0/44**；失败原因里 `配置响应缺少 providers` 归零，只剩线路质量类。两处修复叠加后导入恢复正常（详见 zcode2api-plus `docs/releases/v2.15.3-go.md` 的发布验证记录）。
+
+### 观察项
+
+- 仓库从 45–53 涨到 133 后 `refresh_min_due=25` 仍合理（到期速率 133/900 ≈ 0.15 条/秒，25 条约 2.8 分钟攒够）；仓库继续增长到 300+ 时再等比放大。
+- 发现批单批中位 132 秒是当前机时主体（78%）；要继续提高覆盖面只能提高检测并发或放宽单批预算，不属于本版范围。
