@@ -16,6 +16,9 @@ services:
     image: proxy-checker:6.7.5
     container_name: proxy-checker
     restart: unless-stopped
+    # 2026-12-25：PID 1 交给 tini，回收 Docker HEALTHCHECK 超时后遗留的孤儿进程，避免僵尸累积。
+    # 背景：server.py 直接以 PID 1 运行时不会 waitpid 回收孤儿；154 上曾累积 3900+ 僵尸。
+    init: true
 
     ports:
       - "${HOST_PORT:-8888}:8888"

@@ -58,8 +58,11 @@ VOLUME ["/data"]
 EXPOSE 8888
 
 # 免鉴权探测：未登录时 GET / 返回 200 的登录页，因此健康检查无需密码。
-HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
-    CMD python -c "import os,urllib.request;r=urllib.request.urlopen('http://127.0.0.1:'+os.environ.get('PORT','8888')+'/',timeout=4);raise SystemExit(0 if r.status==200 else 1)"
+# 2026-12-25：低配 / CPU 超卖的宿主机上，单次 docker exec + Python 启动就可能超过 5s
+# （154 实测健康检查 exec 持续 10–15s，5s timeout 必然误报 unhealthy）。
+# 放宽到 timeout=30s / interval=60s / start-period=30s，urllib 自身 timeout 提到 10s。
+HEALTHCHECK --interval=60s --timeout=30s --start-period=30s --retries=3 \
+    CMD python -c "import os,urllib.request;r=urllib.request.urlopen('http://127.0.0.1:'+os.environ.get('PORT','8888')+'/',timeout=10);raise SystemExit(0 if r.status==200 else 1)"
 
 ENTRYPOINT ["/usr/local/bin/docker-entrypoint.sh"]
 CMD ["python", "server.py"]
