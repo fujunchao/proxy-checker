@@ -8,6 +8,7 @@ import asyncio
 import copy
 import threading
 import json
+import time
 from unittest.mock import patch
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -320,6 +321,141 @@ class CoordinatorRegression(unittest.TestCase):
         self.assertEqual(seen, [item(i)["proxy"] for i in (2, 3, 4)])
         self.assertEqual(server.repo_store(token).maintenance()["source_queues"]["synthetic"], [])
         server.auto_runtime.pop(token)
+
+    def _run_discover(self, token, cfg, run_id="synthetic_run"):
+        seen = []
+
+        class Engine:
+            async def check_many_async(self, proxies, stop_event, rounds, max_concurrent, on_result, target_profile):
+                seen.extend(proxies)
+                for proxy in proxies:
+                    await on_result({**item(3), "proxy": proxy, "original": proxy, "terminal_complete": True,
+                                     "started_at": 1000, "completed_at": 2000})
+
+        def source(*_):
+            return [item(3)["proxy"], item(4)["proxy"]], "synthetic"
+
+        runtime = {"run_id": run_id, "stop": threading.Event(), "results": [], "counts": [0, 0, 0]}
+        server.auto_runtime[token] = runtime
+        try:
+            result = server.execute_maintenance_run(token, cfg, runtime, engine=Engine(), source=source,
+                                                    clock=lambda: 3, source_ids=["synthetic"])
+        finally:
+            server.auto_runtime.pop(token, None)
+        return result, seen
+
+    def test_force_mode_does_not_write_checked_history(self):
+        token = "force_no_checked"
+        cfg = self.config(discover_batch=2, publish_count=1, detect_mode="force")
+        result, seen = self._run_discover(token, cfg, "force_no_checked_run")
+        self.assertEqual(seen, [item(3)["proxy"], item(4)["proxy"]])
+        self.assertEqual(server.read_checked_list(token), [], "force 模式不写检测历史")
+        self.assertEqual(result["repo_added"], 2)
+        self.assertEqual(len(server.read_repo_data(token)), 2, "不写历史不影响本批正常入库")
+
+    def test_skip_mode_still_records_checked_history(self):
+        token = "skip_records_checked"
+        cfg = self.config(discover_batch=2, publish_count=1, detect_mode="skip")
+        result, seen = self._run_discover(token, cfg, "skip_records_checked_run")
+        self.assertEqual(seen, [item(3)["proxy"], item(4)["proxy"]])
+        self.assertEqual(result["repo_added"], 2)
+        self.assertEqual(server.read_checked_list(token), [item(3)["proxy"], item(4)["proxy"]],
+                         "skip 模式保持原有写入语义")
+
+    def test_checked_history_full_degrades_without_failing_batch(self):
+        token = "checked_history_full"
+        cfg = self.config(discover_batch=2, publish_count=1, detect_mode="skip")
+        with patch.object(server, "CHECKED_HISTORY_LIMIT", 2):
+            server.write_checked_list(token, [item(1)["proxy"], item(2)["proxy"]])
+            with self.assertLogs(server.log, level="WARNING") as captured:
+                result, seen = self._run_discover(token, cfg, "checked_history_full_run")
+            self.assertTrue(any("checked history full" in line for line in captured.output),
+                            "到达上限要告警，但不能抛错")
+            self.assertEqual(server.read_checked_list(token), [item(1)["proxy"], item(2)["proxy"]],
+                             "满额后只停止接收新条目，不淘汰已有记录")
+        self.assertEqual(seen, [item(3)["proxy"], item(4)["proxy"]])
+        self.assertEqual(result["repo_added"], 2, "历史写满不能影响本批入库")
+        self.assertEqual(result["incomplete_count"], 0)
+        # 已记录的重复追加不算丢弃：满额后重复条目保持幂等。
+        with patch.object(server, "CHECKED_HISTORY_LIMIT", 2):
+            merged, dropped = server.append_checked_list(token, [item(2)["proxy"]])
+        self.assertEqual((len(merged), dropped), (2, 0))
+
+    def test_failed_auto_run_backs_off_and_retries_instead_of_pausing(self):
+        token = "failed_retry_policy"
+        server.save_auto_config(token, self.config(enabled=True, detect_mode="force"))
+
+        def runtime(run_id):
+            return {"run_id": run_id, "reason": "schedule", "stop": threading.Event(), "results": [],
+                    "counts": [0, 0, 0], "done": 0, "total": 0, "started_at": time.time() - 5,
+                    "target_profile": "generic", "rounds": 2, "max_concurrent": 200,
+                    "detect_mode": "force", "repo_update_policy": "stable_only"}
+
+        before = time.time()
+        server.finalize_auto_run(token, runtime("failed_1"), "failed", error="合成失败")
+        state = server.load_auto_record(token)["state"]
+        self.assertFalse(state["maintenance_paused"], "失败不能永久暂停持续维护")
+        self.assertEqual(state["status"], "failed")
+        self.assertEqual(state["consecutive_failures"], 1)
+        self.assertEqual(state["failure_retry_seconds"], 60)
+        self.assertGreaterEqual(state["next_run_at"], int(before + 59))
+        self.assertLessEqual(state["next_run_at"], int(time.time() + 61))
+        with patch.object(server, "start_auto_run", return_value=(True, "next")) as start:
+            server.scheduler_tick(now=state["next_run_at"])
+        self.assertIn(token, [call.args[0] for call in start.call_args_list],
+                      "退避到期后调度器应能再次启动该工作区")
+        server.finalize_auto_run(token, runtime("failed_2"), "failed", error="合成失败")
+        state = server.load_auto_record(token)["state"]
+        self.assertEqual((state["consecutive_failures"], state["failure_retry_seconds"]), (2, 120))
+        server.finalize_auto_run(token, runtime("failed_3"), "failed", error="合成失败")
+        state = server.load_auto_record(token)["state"]
+        self.assertEqual(state["failure_retry_seconds"], 300)
+        server.finalize_auto_run(token, runtime("recovered_1"), "completed")
+        state = server.load_auto_record(token)["state"]
+        self.assertEqual(state["status"], "completed")
+        self.assertEqual((state["consecutive_failures"], state["failure_retry_seconds"]), (0, 0))
+        self.assertFalse(state["maintenance_paused"])
+
+    def test_manual_stop_still_pauses_and_backoff_table_is_bounded(self):
+        token = "manual_stop_policy"
+        server.save_auto_config(token, self.config(enabled=True))
+        runtime = {"run_id": "stopped_1", "reason": "manual", "stop": threading.Event(), "results": [],
+                   "counts": [0, 0, 0], "done": 0, "total": 0, "started_at": time.time() - 1,
+                   "target_profile": "generic", "rounds": 2, "max_concurrent": 200,
+                   "detect_mode": "skip", "repo_update_policy": "stable_only", "config_generation": 1}
+        server.finalize_auto_run(token, runtime, "stopped")
+        state = server.load_auto_record(token)["state"]
+        self.assertTrue(state["maintenance_paused"], "用户主动停止仍保持暂停语义")
+        with open(server.auto_json_path(token), encoding="utf-8") as f:
+            self.assertIsNone(json.load(f)["state"]["next_run_at"], "停止落盘时清空下次执行时间")
+        self.assertEqual(server.auto_failure_retry_seconds(1), 60)
+        self.assertEqual(server.auto_failure_retry_seconds(99), 1800)
+        self.assertEqual(server.auto_failure_retry_seconds("bad"), 60)
+
+    def test_startup_recovers_legacy_failed_pause_but_not_manual_stop(self):
+        paused = "legacy_failed_paused"
+        server.save_auto_config(paused, self.config(enabled=True, detect_mode="force"))
+        record = server.load_auto_record(paused)
+        record["state"].update(maintenance_paused=True, status="failed", stage="failed", next_run_at=None,
+                               error="检测历史达到 200000 条容量上限，请导出后显式清理")
+        server.save_auto_record(paused, record)
+        stopped = "manual_stopped_state"
+        server.save_auto_config(stopped, self.config(enabled=True))
+        record = server.load_auto_record(stopped)
+        record["state"].update(maintenance_paused=True, status="stopped", stage="stopped", next_run_at=None, error=None)
+        server.save_auto_record(stopped, record)
+        before = int(time.time())
+        server.mark_interrupted_auto_runs()
+        recovered = server.load_auto_record(paused)["state"]
+        self.assertFalse(recovered["maintenance_paused"], "旧版失败暂停应自动恢复")
+        self.assertGreaterEqual(recovered["next_run_at"], before + 1)
+        self.assertLessEqual(recovered["next_run_at"], int(time.time()) + 5)
+        self.assertEqual(recovered["status"], "failed", "错误信息保留到下一次真正启动")
+        manual = server.load_auto_record(stopped)["state"]
+        self.assertTrue(manual["maintenance_paused"], "用户主动停止不能被启动恢复逻辑解除")
+        with open(server.auto_json_path(stopped), encoding="utf-8") as f:
+            self.assertIsNone(json.load(f)["state"]["next_run_at"],
+                              "人工停止的落盘记录不应被启动恢复写入 next_run_at")
 
     def test_old_configuration_is_not_enabled_or_forced(self):
         cfg = server.normalize_auto_config({"enabled": False, "detect_mode": "skip"})

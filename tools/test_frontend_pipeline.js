@@ -58,4 +58,77 @@ history.context.markChecked('http://after-clear:80');
 history.reply(clearing, {ok: true});
 history.runTimer(history.context.checkedSyncTimer);
 assert.deepEqual(history.requests.at(-1).body.proxies, ['http://after-clear:80']);
+
+// 检测历史只服务 skip：force 模式（含“强制检测全部”）不写历史、不触发上传。
+function autoRun(mode, proxy) {
+  const b = create();
+  b.context.checkedIncremental = true;
+  b.context.processAutoRealtimeResults({config: {maintenance_mode: 'continuous', detect_mode: mode},
+    state: {session_id: mode + '-run', running: true}, new: [{proxy, valid: true}]});
+  return b;
+}
+const autoForce = autoRun('force', 'http://auto-force:80');
+assert.equal(autoForce.context.getCheckedCount(), 0, 'force 自动结果不进入检测历史');
+assert.equal(autoForce.context.checkedSyncTimer, null, 'force 自动结果不触发历史上传');
+const autoSkip = autoRun('skip', 'http://auto-skip:80');
+assert.equal(autoSkip.context.getCheckedCount(), 1, 'skip 自动结果保持写入检测历史');
+autoSkip.context.syncCheckedToServer();
+assert.ok(autoSkip.context.checkedSyncTimer, 'skip 自动结果应排队增量上传');
+autoSkip.runTimer(autoSkip.context.checkedSyncTimer);
+const autoUpload = autoSkip.requests.at(-1);
+assert.ok(autoUpload.url.endsWith('/api/checked/append'));
+assert.deepEqual(autoUpload.body.proxies, ['http://auto-skip:80']);
+
+function manualRun(mode, force) {
+  const b = create();
+  b.context.checkedIncremental = true;
+  b.context.setDetectMode(mode);
+  b.context.proxyInput.value = 'http://manual-proxy:80';
+  b.context.startCheck(Object.assign({skipAutoCheck: true}, force ? {force: true} : {}));
+  const start = b.requests.find(r => r.url.endsWith('/api/start'));
+  assert.ok(start, '手动检测应发出 /api/start');
+  b.reply(start, {session_id: 'manual-' + mode + (force ? '-forced' : ''), total: 1});
+  const pollReq = b.requests.filter(r => r.url.endsWith('/api/status')).at(-1);
+  assert.ok(pollReq, '手动检测应轮询 /api/status');
+  b.reply(pollReq, {new: [{proxy: 'http://manual-proxy:80', original: 'http://manual-proxy:80', valid: true}],
+    total_done: 1, total: 1, finished: true});
+  return b;
+}
+const manualSkip = manualRun('skip', false);
+assert.equal(manualSkip.context.getCheckedCount(), 1, 'skip 手动检测写入检测历史');
+assert.ok(manualSkip.context.checkedSyncTimer, 'skip 手动检测应排队历史增量上传');
+assert.equal(manualSkip.context.checkRecordsHistory, true);
+const manualForce = manualRun('force', false);
+assert.equal(manualForce.context.getCheckedCount(), 0, 'force 手动检测不写检测历史');
+assert.equal(manualForce.context.checkedSyncTimer, null);
+assert.equal(manualForce.context.checkRecordsHistory, false);
+const manualRecheck = manualRun('skip', true);
+assert.equal(manualRecheck.context.getCheckedCount(), 0, '“强制检测全部”即使当前模式为 skip 也不写历史');
+assert.equal(manualRecheck.context.checkRecordsHistory, false);
+assert.equal(manualForce.context.shouldRecordChecked(false, 'skip'), true);
+assert.equal(manualForce.context.shouldRecordChecked(false, 'force'), false);
+assert.equal(manualForce.context.shouldRecordChecked(true, 'skip'), false);
+
+// 刷新后恢复活动的手动检测：写入历史语义随活动会话持久化，不能因重载丢失。
+const sharedRestore = new Map();
+const beforeReload = browser(sharedRestore);
+bind(beforeReload, 'restore_history');
+beforeReload.context.checkedIncremental = true;
+beforeReload.context.setDetectMode('skip');
+beforeReload.context.proxyInput.value = 'http://restore-skip:80';
+beforeReload.context.startCheck({skipAutoCheck: true});
+beforeReload.reply(beforeReload.requests.find(r => r.url.endsWith('/api/start')),
+  {session_id: 'restore-session', total: 1});
+const activeKey = Array.from(sharedRestore.keys()).find(k => k.startsWith('proxy_checker_active_session'));
+assert.ok(activeKey, '活动会话应写入本地存储');
+assert.equal(JSON.parse(sharedRestore.get(activeKey)).record_history, true,
+  '活动会话要持久化“写检测历史”语义');
+const afterReload = browser(sharedRestore);
+bind(afterReload, 'restore_history');
+afterReload.context.checkedIncremental = true;
+const restorePoll = afterReload.requests.filter(r => r.url.endsWith('/api/status')).at(-1);
+assert.ok(restorePoll, '刷新后应恢复活动会话并继续轮询');
+afterReload.reply(restorePoll, {new: [{proxy: 'http://restore-skip:80', original: 'http://restore-skip:80', valid: true}],
+  total_done: 1, total: 1, finished: true});
+assert.equal(afterReload.context.getCheckedCount(), 1, '恢复的 skip 会话完成后仍写检测历史');
 console.log('frontend pipeline ok');

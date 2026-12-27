@@ -504,6 +504,8 @@ function startCheck(options){
     toast("所有代理均已检测过，请切换到'强制检测全部'模式或清空检测记录");
     return;
   }
+  // 检测历史只服务 skip 模式：force 或“强制检测全部”不写入，避免只增不减撑爆历史上限。
+  checkRecordsHistory=shouldRecordChecked(options.force,detectMode);
 
   clearActiveSession();
   resetResultRenderLimits('results');
@@ -547,6 +549,7 @@ function saveActiveSession(){
     total:totalCount,
     input:proxyInput.value,
     results_index:resultsIndex,
+    record_history:checkRecordsHistory,
     created:Date.now()
   }));
 }
@@ -586,11 +589,13 @@ function poll(){
       saveActiveSession();
     }
     if(res.finished){
-      // Mark all detected proxies as checked
-      var allDetected=V.concat(U).concat(F);
-      markCheckedBatch(allDetected.map(function(r){return r.original||r.proxy}));
-      saveCheckedLocal();
-      syncCheckedToServer();
+      // 只有以 skip 语义启动的手动检测才写入“已检测”历史；force 结果只展示不记历史。
+      if(checkRecordsHistory){
+        var allDetected=V.concat(U).concat(F);
+        markCheckedBatch(allDetected.map(function(r){return r.original||r.proxy}));
+        saveCheckedLocal();
+        syncCheckedToServer();
+      }
       clearActiveSession();
       finishCheck(false);
       toast("检测完成: "+V.length+" 稳定, "+U.length+" 不稳定, "+F.length+" 失效");
@@ -1452,9 +1457,13 @@ function processAutoRealtimeResults(data){
       if(!key)return;
       autoRunResultKeys[key]=true;
     });
-    markCheckedBatch(incoming.map(function(r){return r.original||r.proxy}).filter(Boolean));
-    saveCheckedLocal();
-    syncCheckedToServer();
+    // 与后端一致：只有自动任务本身是 skip 模式才写检测历史（force 不增长历史）。
+    var autoDetectMode=(data.config&&data.config.detect_mode)||'skip';
+    if(shouldRecordChecked(false,autoDetectMode)){
+      markCheckedBatch(incoming.map(function(r){return r.original||r.proxy}).filter(Boolean));
+      saveCheckedLocal();
+      syncCheckedToServer();
+    }
   }
   if(typeof data.results_index==='number')autoResultsIndex=data.results_index;
   if(changed){
@@ -2160,6 +2169,7 @@ function loadRepoFromServer(callback,options){
 var RESULTS_KEY='proxy_checker_results';
 var CHECKED_KEY='proxy_checker_checked';
 var detectMode=localStorage.getItem('proxy_checker_detect_mode')||'skip'; // 'skip' or 'force'
+var checkRecordsHistory=false; // 本次手动检测是否按 skip 语义写入检测历史
 var checkedProxies=new Set();
 var checkedSyncTimer=null;
 var checkedIncremental=false,checkedPending=new Set(),checkedSyncBusy=false;
@@ -2236,6 +2246,7 @@ function markChecked(proxy){
   checkedPending.add(proxy);
   return true;
 }
+function shouldRecordChecked(force,mode){return !force&&mode==='skip'}
 function markCheckedBatch(proxies){
   var changed=false;
   proxies.forEach(function(p){changed=markChecked(p)||changed});
@@ -2411,6 +2422,10 @@ function restoreActiveSession(){
     concurrentInput.value=String(normalizeConcurrent(active.max_concurrent));
     localStorage.setItem(CONCURRENT_KEY,concurrentInput.value);
   }
+  // 刷新后恢复活动会话时，沿用启动时记录的“是否写检测历史”语义；
+  // 旧版本存档没有该字段，按旧行为默认跟随 skip 模式。
+  checkRecordsHistory=active.record_history===true||
+    (active.record_history===undefined&&shouldRecordChecked(false,detectMode));
   updateTargetProfileUI();
   busy=true;
   totalCount=active.total||V.length+U.length+F.length;

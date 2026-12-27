@@ -185,6 +185,12 @@ if WORKSPACE_TOKEN and not (
 MAX_CHECK_ROUNDS = max(1, min(10, MAX_CHECK_ROUNDS))
 CHECK_ROUNDS = max(1, min(MAX_CHECK_ROUNDS, CHECK_ROUNDS))
 RUN_LOG_LIMIT = max(20, min(1000, RUN_LOG_LIMIT))
+# 检测历史（skip 模式的“已检测”缓存）容量上限：到上限后自动追加只降级告警，
+# 不再把已发布批次改判失败；显式覆盖写入（/api/checked/save）仍拒绝超限。
+CHECKED_HISTORY_LIMIT = 200000
+# 持续维护失败后的自动重试退避（秒）：按连续失败次数递增，封顶 30 分钟。
+# 失败不再置 maintenance_paused（只有用户主动停止才暂停）。
+AUTO_FAILURE_RETRY_SECONDS = (60, 120, 300, 600, 1800)
 if APP_TIMEZONE not in TIMEZONE_IDS:
     APP_TIMEZONE = "UTC"
 
@@ -662,26 +668,57 @@ def read_checked_list(token):
 
 
 def write_checked_list(token, proxies):
+    """显式覆盖写入检测历史；超过容量上限仍拒绝（调用方必须自行清理/导出）。"""
     proxies = normalize_proxy_list(proxies)
-    if len(proxies) > 200000:
-        raise RepositoryError("检测历史达到 200000 条容量上限，请导出后显式清理")
+    if len(proxies) > CHECKED_HISTORY_LIMIT:
+        raise RepositoryError(f"检测历史达到 {CHECKED_HISTORY_LIMIT} 条容量上限，请导出后显式清理")
     with checked_lock:
         atomic_write_text(checked_txt_path(token), "\n".join(proxies))
     return proxies
 
 
 def append_checked_list(token, proxies):
-    # 浏览器增量追加与后台完成写入共享锁，重复请求不造成重复或无谓落盘。
+    """追加检测历史，返回 (合并后的列表, 因容量上限未写入的条数)。
+
+    浏览器增量追加与后台完成写入共享锁，重复请求不造成重复或无谓落盘。
+    到上限后只停止接收新条目并如实返回 dropped：不抛错、不淘汰已有记录
+    （skip 语义仍以已记录条目为准）；自动任务路径不得因历史写满而失败。
+    """
     with checked_lock:
         existing = read_checked_list(token)
         seen = {proxy_key(proxy) for proxy in existing}
         merged = list(existing)
+        dropped = 0
         for proxy in normalize_proxy_list(proxies):
             key = proxy_key(proxy)
-            if key not in seen:
-                seen.add(key)
-                merged.append(proxy)
-        return write_checked_list(token, merged) if len(merged) != len(existing) else existing
+            if key in seen:
+                continue
+            if len(merged) >= CHECKED_HISTORY_LIMIT:
+                dropped += 1
+                continue
+            seen.add(key)
+            merged.append(proxy)
+        if len(merged) != len(existing):
+            write_checked_list(token, merged)
+        return merged, dropped
+
+
+def record_checked_history(token, proxies):
+    """自动任务完成后记录检测历史（只在 skip 模式调用）。
+
+    历史是辅助缓存：任何写入问题只告警，绝不能把已经完成/发布的批次改判为 failed。
+    """
+    try:
+        merged, dropped = append_checked_list(token, proxies)
+    except Exception as exc:
+        log.error("checked history save failed workspace=%s error_type=%s",
+                  hashlib.sha256(token.encode()).hexdigest()[:10], type(exc).__name__)
+        return 0
+    if dropped:
+        log.warning("checked history full workspace=%s limit=%s dropped=%s count=%s",
+                    hashlib.sha256(token.encode()).hexdigest()[:10], CHECKED_HISTORY_LIMIT,
+                    dropped, len(merged))
+    return dropped
 
 
 def compact_run_log(entry):
@@ -835,6 +872,8 @@ def default_auto_state(config=None):
         "next_run_at": None,
         "last_summary": None,
         "history": [],
+        "consecutive_failures": 0,
+        "failure_retry_seconds": 0,
     }
 
 
@@ -902,6 +941,15 @@ def compute_next_run(config, now=None):
             target = target + timedelta(days=1)
         return int(target.timestamp())
     return int(now + config["interval_hours"] * 3600)
+
+
+def auto_failure_retry_seconds(failures):
+    """连续失败第 N 次（N>=1）后的重试等待秒数；按退避表递增，封顶 30 分钟。"""
+    try:
+        index = max(1, int(failures))
+    except (TypeError, ValueError):
+        index = 1
+    return AUTO_FAILURE_RETRY_SECONDS[min(index, len(AUTO_FAILURE_RETRY_SECONDS)) - 1]
 
 
 def server_time_payload(timezone_id=None):
@@ -1473,12 +1521,25 @@ def finalize_auto_run(token, runtime, status, error=None, repo_summary=None):
             **{k: runtime[k] for k in MAINTENANCE_STATUS_FIELDS if k in runtime},
         })
         if config["maintenance_mode"] == "continuous":
-            if status == "stopped" and state.get("config_generation", 0) == runtime.get("config_generation", 0):
+            if status == "completed":
+                state["consecutive_failures"] = 0
+                state["failure_retry_seconds"] = 0
+                if runtime.get("next_delay") and config.get("enabled"):
+                    state["next_run_at"] = int(time.time() + runtime["next_delay"])
+            elif status == "stopped" and state.get("config_generation", 0) == runtime.get("config_generation", 0):
                 state["maintenance_paused"] = True
                 state["next_run_at"] = None
+                state["consecutive_failures"] = 0
+                state["failure_retry_seconds"] = 0
             elif status == "failed":
-                state["next_run_at"] = None
-                state["maintenance_paused"] = True
+                # 失败不再永久 paused：按连续失败次数退避后自动重试。
+                # 只有用户主动停止（上面的 stopped 分支）才置 maintenance_paused。
+                failures = int(state.get("consecutive_failures") or 0) + 1
+                delay = auto_failure_retry_seconds(failures)
+                state["consecutive_failures"] = failures
+                state["failure_retry_seconds"] = delay
+                state["maintenance_paused"] = False
+                state["next_run_at"] = int(time.time() + delay) if config.get("enabled") else None
             elif runtime.get("next_delay") and config.get("enabled"):
                 state["next_run_at"] = int(time.time() + runtime["next_delay"])
         append_auto_history(state, summary)
@@ -1686,8 +1747,8 @@ def execute_maintenance_run(token, config, runtime, *, engine=None, source=None,
             await asyncio.to_thread(store.finish, runtime["run_id"])
 
     summary, completed = asyncio.run(run())
-    if completed and not runtime["stop"].is_set():
-        append_checked_list(token, completed)
+    if completed and not runtime["stop"].is_set() and config.get("detect_mode", "skip") == "skip":
+        record_checked_history(token, completed)
     return {**summary, **store.summary()}
 
 
@@ -1769,7 +1830,8 @@ def execute_auto_run(token, config, run_id, reason):
 
         update_auto_runtime(token, stage="updating_repo")
         detected = [result.get("original") or result.get("proxy") for result in runtime.get("results", [])]
-        append_checked_list(token, detected)
+        if config.get("detect_mode", "skip") == "skip":
+            record_checked_history(token, detected)
         observations = [make_observation(context, r, i) for i, r in enumerate(runtime.get("results", []))]
         repo_summary = repo_store(token).publish(context, observations, config["repo_update_policy"])
         repo_store(token).finish(run_id)
@@ -1890,6 +1952,10 @@ def _start_reserved_auto_run(token, reason):
         auto_stopped_results.pop(token, None)
         state = record["state"]
         state["maintenance_paused"] = False
+        if reason != "schedule":
+            # 用户手动“立即运行”视为新一轮：失败退避从第一档重新开始。
+            state["consecutive_failures"] = 0
+            state["failure_retry_seconds"] = 0
         state.update({
             "running": True,
             "status": "running",
@@ -1917,7 +1983,8 @@ def stop_auto_run(token):
         if not runtime:
             record = load_auto_record(token)
             if record["config"]["maintenance_mode"] == "continuous":
-                record["state"].update(maintenance_paused=True, next_run_at=None, status="stopped", stage="stopped")
+                record["state"].update(maintenance_paused=True, next_run_at=None, status="stopped", stage="stopped",
+                                       consecutive_failures=0, failure_retry_seconds=0)
                 repo_store(token).fence()
                 save_auto_record(token, record)
                 return True
@@ -1941,6 +2008,8 @@ def save_auto_config(token, config):
         state = record["state"]
         state["config_generation"] = state.get("config_generation", 0) + 1
         state["maintenance_paused"] = False
+        state["consecutive_failures"] = 0
+        state["failure_retry_seconds"] = 0
         runtime = auto_runtime.get(token)
         if runtime:
             runtime["stop"].set()
@@ -1957,6 +2026,23 @@ def save_auto_config(token, config):
         return save_auto_record(token, {"config": normalized, "state": state})
 
 
+def recover_failed_pause(record, now=None):
+    """升级迁移：旧版本把 failed 落成 maintenance_paused=true（永久停摆）。
+
+    只处理“失败暂停”（status=failed）且启用中的持续维护：清 paused 并排一次 now+2 的重试；
+    用户主动停止（status=stopped）保持暂停，不动。
+    """
+    config = normalize_auto_config(record.get("config", {}))
+    state = record.get("state") or {}
+    if (config.get("enabled") and config.get("maintenance_mode") == "continuous"
+            and state.get("maintenance_paused") and state.get("status") == "failed"
+            and not state.get("running")):
+        state["maintenance_paused"] = False
+        state["next_run_at"] = int((time.time() if now is None else now) + 2)
+        return True
+    return False
+
+
 def mark_interrupted_auto_runs():
     now = int(time.time())
     for token in list_auto_tokens():
@@ -1968,32 +2054,36 @@ def mark_interrupted_auto_runs():
                 continue
             config = normalize_auto_config(record.get("config", {}))
             state = record["state"]
-            if not state.get("running"):
+            if state.get("running"):
+                summary = {
+                    "status": "interrupted",
+                    "reason": "service_restart",
+                    "started_at": state.get("started_at"),
+                    "finished_at": now,
+                    "duration_seconds": 0,
+                    "target_profile": config.get("target_profile", "generic"),
+                    "rounds": config.get("rounds", CHECK_ROUNDS),
+                    "max_concurrent": config.get("max_concurrent", MAX_CONCURRENT),
+                    "detect_mode": config.get("detect_mode", "skip"),
+                    "repo_update_policy": config.get("repo_update_policy", "stable_only"),
+                    "error": "服务重启，上一轮自动任务已中断",
+                }
+                state.update({
+                    "running": False,
+                    "status": "interrupted",
+                    "stage": "interrupted",
+                    "session_id": None,
+                    "finished_at": now,
+                    "next_run_at": now if config.get("enabled") else None,
+                    "error": summary["error"],
+                })
+                append_auto_history(state, summary)
+                save_auto_record(token, {"config": config, "state": state})
                 continue
-            summary = {
-                "status": "interrupted",
-                "reason": "service_restart",
-                "started_at": state.get("started_at"),
-                "finished_at": now,
-                "duration_seconds": 0,
-                "target_profile": config.get("target_profile", "generic"),
-                "rounds": config.get("rounds", CHECK_ROUNDS),
-                "max_concurrent": config.get("max_concurrent", MAX_CONCURRENT),
-                "detect_mode": config.get("detect_mode", "skip"),
-                "repo_update_policy": config.get("repo_update_policy", "stable_only"),
-                "error": "服务重启，上一轮自动任务已中断",
-            }
-            state.update({
-                "running": False,
-                "status": "interrupted",
-                "stage": "interrupted",
-                "session_id": None,
-                "finished_at": now,
-                "next_run_at": now if config.get("enabled") else None,
-                "error": summary["error"],
-            })
-            append_auto_history(state, summary)
-            save_auto_record(token, {"config": config, "state": state})
+            if recover_failed_pause(record, now):
+                save_auto_record(token, {"config": config, "state": state})
+                log.warning("maintenance failed pause recovered workspace=%s next_run_at=%s",
+                            hashlib.sha256(token.encode()).hexdigest()[:10], state.get("next_run_at"))
 
 
 def scheduler_tick(now=None):
@@ -2449,8 +2539,8 @@ class Handler(SimpleHTTPRequestHandler):
                 if not isinstance(proxies, list) or len(proxies) > 1000:
                     self._json(400, {"error": "每次最多追加 1000 条历史"})
                     return
-                merged = append_checked_list(body.get("token", "default"), proxies)
-                self._json(200, {"ok": True, "count": len(merged)})
+                merged, dropped = append_checked_list(body.get("token", "default"), proxies)
+                self._json(200, {"ok": True, "count": len(merged), "dropped": dropped, "full": dropped > 0})
 
             elif self.path == "/api/stop":
                 sid = body.get("session_id", "")
