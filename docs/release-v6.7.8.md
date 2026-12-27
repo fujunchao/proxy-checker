@@ -49,11 +49,38 @@
 - 部署后：`force` 模式的 `checked_data` 不再增长；若旧状态仍是 `failed + maintenance_paused`，重启后会自动排一次重试。
 - 回滚：镜像标签回退 `v6.7.7`；无需数据回滚。
 
-## 未验证
++## 发布验证记录（2026-12-27）
 
-- 生产 24h 长跑观察（维护持续运行、`checked_data` 在 force 下不增长、池子稳定）在发布后补记。
-- 手动在页面切换 skip/force 的浏览器端到端点击由前端桩测试覆盖，未做真实浏览器点击。
+### CI 与镜像
 
-## 发布验证记录
+- 分支 `codex/checked-history-resilience`（`30cb42d`）的 `tests` 工作流：**成功**（run 52065530321；后端/前端/完整冒烟 + Docker 冒烟 isolated + fixed 三任务全绿）。
+- 合并到 `main`（`a27ed7b`）的 `tests` 工作流：**成功**（run 52065725092）。
+- 标签 `v6.7.8` → `a27ed7b` 的 `docker` 工作流：**成功**（run 52065747662；tests 三任务 + build 全绿）。
+- 镜像 `ghcr.io/fujunchao/proxy-checker:v6.7.8`，digest `sha256:ce67c2cdb393d221d3ba9841b5b7e284a985c9ad8b0f7876f1179e247fe5b485`；标签 `org.opencontainers.image.version=v6.7.8`、`revision=a27ed7beaac2b690db3e32a1529a5f6a64830887`。
 
-（发布与部署后补充）
+### 部署（154 / /opt/1panel/apps/local/proxy-checker）
+
+- 备份 `docker-compose.yml.bak_pre_678_20261227T140352Z`（另存于 `/opt/1panel/backups/prx-recover-20261227T130433Z/proxy-checker.docker-compose.pre_678.yml`）。
+- 仅把 Compose 的镜像标签 `:latest` → `:v6.7.8`；`docker compose -f docker-compose.yml up -d` 重建容器（StartedAt 2026-12-27T06:04:03Z / 14:04:03 CST，RestartCount=0）；`/data` 卷保留，14:06:42 起 `Up (healthy)`。
+- 启动日志 14:04:19 `Proxy Checker running`、`Auto mode scheduler started`；镜像 `sha256:ce67c2cd…`。
+
+### 部署后观察（约 10 分钟）
+
+| 项 | 结果 |
+| --- | --- |
+| 自动任务状态 | `enabled=true`、`detect_mode=force`、`maintenance_paused=false`、`consecutive_failures=0`、`failure_retry_seconds=0`、`error=null` |
+| 维护批次 | 14:04:25 discover selected=200 → 14:07:21 `completed done=200 total=200`；14:07:27 refresh → 14:09:32 completed 25/25；14:12:26 completed 200/200 |
+| 仓库 | revision 392388 → 392428（+40），repo_added 9，discovery_pending 18900 → 18500；持续发现与发布 |
+| 检测历史（force） | 部署前 14:03:52 = **3175 行**；14:04:22 / 14:06:42 / 14:08:36 / 14:13:22 均为 **3175 行**；期间完成 3 个批次、多次 publish，`checked_data` **未增长**；`server.log` 无 `checked history` 告警 |
+| 错误 | 14:04 后 `server.log` 无 error/traceback；容器 healthy |
+| 下游 zcode2api | 14:13:41 自动导入 `completed`：received 35、existing 11、blocked 10、candidates 14、probed 14、passed 8、added 8 → total 30；池子约 29–30 条（部署前 23–30 条），持续自动导入正常 |
+
+### 回滚
+
+- `cp docker-compose.yml.bak_pre_678_20261227T140352Z docker-compose.yml && docker compose -f docker-compose.yml up -d`；本机仍有 `v6.7.7` 镜像；无数据迁移。
+
+### 仍未覆盖
+
+- 24h 长跑观察（维护持续运行、`checked_data` 在 force 下持续不增长、池子稳定 30+）。
+- 失败退避 / 停止态异常 / 旧 failed+paused 启动恢复由单测与集成测试覆盖，生产未实际触发这些故障路径。
+- 真实浏览器点击切换 skip/force 未做；前端桩测试覆盖了自动/手动/活动会话恢复三条路径。
