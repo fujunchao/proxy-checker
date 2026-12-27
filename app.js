@@ -1458,7 +1458,9 @@ function processAutoRealtimeResults(data){
       autoRunResultKeys[key]=true;
     });
     // 与后端一致：只有自动任务本身是 skip 模式才写检测历史（force 不增长历史）。
-    var autoDetectMode=(data.config&&data.config.detect_mode)||'skip';
+    // 优先用本 run 启动时记录的 detect_mode（state.detect_mode）：保存配置切换模式时，
+    // 旧 run 的尾页结果仍应按它启动时的模式决定是否写历史。
+    var autoDetectMode=state.detect_mode||(data.config&&data.config.detect_mode)||'skip';
     if(shouldRecordChecked(false,autoDetectMode)){
       markCheckedBatch(incoming.map(function(r){return r.original||r.proxy}).filter(Boolean));
       saveCheckedLocal();

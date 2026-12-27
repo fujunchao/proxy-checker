@@ -78,6 +78,12 @@ autoSkip.runTimer(autoSkip.context.checkedSyncTimer);
 const autoUpload = autoSkip.requests.at(-1);
 assert.ok(autoUpload.url.endsWith('/api/checked/append'));
 assert.deepEqual(autoUpload.body.proxies, ['http://auto-skip:80']);
+// 运行中的 run 以启动时的 detect_mode 为准（state.detect_mode），不被后来保存的配置改写。
+const runMode = create();
+runMode.context.checkedIncremental = true;
+runMode.context.processAutoRealtimeResults({config: {maintenance_mode: 'continuous', detect_mode: 'skip'},
+  state: {session_id: 'run-mode', running: true, detect_mode: 'force'}, new: [{proxy: 'http://run-mode-force:80', valid: true}]});
+assert.equal(runMode.context.getCheckedCount(), 0, '本次 run 的 detect_mode 优先于当前保存的配置');
 
 function manualRun(mode, force) {
   const b = create();
@@ -123,6 +129,11 @@ const activeKey = Array.from(sharedRestore.keys()).find(k => k.startsWith('proxy
 assert.ok(activeKey, '活动会话应写入本地存储');
 assert.equal(JSON.parse(sharedRestore.get(activeKey)).record_history, true,
   '活动会话要持久化“写检测历史”语义');
+// 旧版活动会话没有 record_history：按旧行为跟随当前检测模式（skip → 写）。
+const legacyShared = new Map(sharedRestore);
+const legacyActive = JSON.parse(legacyShared.get(activeKey));
+delete legacyActive.record_history;
+legacyShared.set(activeKey, JSON.stringify(legacyActive));
 const afterReload = browser(sharedRestore);
 bind(afterReload, 'restore_history');
 afterReload.context.checkedIncremental = true;
@@ -131,4 +142,33 @@ assert.ok(restorePoll, '刷新后应恢复活动会话并继续轮询');
 afterReload.reply(restorePoll, {new: [{proxy: 'http://restore-skip:80', original: 'http://restore-skip:80', valid: true}],
   total_done: 1, total: 1, finished: true});
 assert.equal(afterReload.context.getCheckedCount(), 1, '恢复的 skip 会话完成后仍写检测历史');
+const legacyReload = browser(legacyShared);
+bind(legacyReload, 'restore_history');
+legacyReload.context.checkedIncremental = true;
+assert.equal(legacyReload.context.checkRecordsHistory, true, '旧存档缺失 record_history 时按当前模式回退');
+const legacyPoll = legacyReload.requests.filter(r => r.url.endsWith('/api/status')).at(-1);
+assert.ok(legacyPoll, '旧存档也应恢复活动会话');
+legacyReload.reply(legacyPoll, {new: [{proxy: 'http://legacy-restore:80', original: 'http://legacy-restore:80', valid: true}],
+  total_done: 1, total: 1, finished: true});
+assert.equal(legacyReload.context.getCheckedCount(), 1, '旧存档回退 skip 语义仍写检测历史');
+// force 会话恢复后不写历史。
+const sharedForce = new Map();
+const forceStart = browser(sharedForce);
+bind(forceStart, 'restore_force');
+forceStart.context.checkedIncremental = true;
+forceStart.context.setDetectMode('force');
+forceStart.context.proxyInput.value = 'http://restore-force:80';
+forceStart.context.startCheck({skipAutoCheck: true});
+forceStart.reply(forceStart.requests.find(r => r.url.endsWith('/api/start')), {session_id: 'restore-force-session', total: 1});
+const forceKey = Array.from(sharedForce.keys()).find(k => k.startsWith('proxy_checker_active_session'));
+assert.equal(JSON.parse(sharedForce.get(forceKey)).record_history, false, 'force 活动会话应持久化 false');
+const forceReload = browser(sharedForce);
+bind(forceReload, 'restore_force');
+forceReload.context.checkedIncremental = true;
+assert.equal(forceReload.context.checkRecordsHistory, false, 'force 会话恢复后不写历史');
+const forcePoll = forceReload.requests.filter(r => r.url.endsWith('/api/status')).at(-1);
+assert.ok(forcePoll, 'force 会话也应恢复活动状态');
+forceReload.reply(forcePoll, {new: [{proxy: 'http://restore-force:80', original: 'http://restore-force:80', valid: true}],
+  total_done: 1, total: 1, finished: true});
+assert.equal(forceReload.context.getCheckedCount(), 0, '恢复的 force 会话完成后不写检测历史');
 console.log('frontend pipeline ok');

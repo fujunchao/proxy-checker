@@ -31,7 +31,7 @@
 - `server.py`：`execute_maintenance_run`（continuous）与 `execute_auto_run`（legacy）只在 `config["detect_mode"] == "skip"` 时写历史；`force` 完全不追加。读取逻辑不变（仍只在 `skip` 时读）。
 - `app.js`：
   - 手动检测完成（`poll` 的 `res.finished`）：仅当本次以 skip 语义启动（`!options.force && detectMode === 'skip'`）才 `markCheckedBatch` + `saveCheckedLocal` + `syncCheckedToServer`；
-  - 自动结果实时流（`processAutoRealtimeResults`）：仅当 `data.config.detect_mode === 'skip'` 才标记/上传；
+  - 自动结果实时流（`processAutoRealtimeResults`）：仅当本次 run 启动时的 `detect_mode === 'skip'` 才标记/上传。run 启动时把 `detect_mode` 写入 `state.detect_mode`，前端优先使用它，避免保存配置切换模式瞬间旧 run 尾页结果被按新配置误判；旧状态缺失时回退 `config.detect_mode`；
   - 手动检测把“本次是否写历史”随活动会话持久化（`record_history`），刷新恢复后仍按原语义；旧存档无该字段时按旧行为跟随当前检测模式；
   - 纯逻辑抽成 `shouldRecordChecked(force, mode)`，便于单测。
 - 显式 `/api/checked/append`、`/api/checked/save`、页面「清空检测记录」保留：它们仍可手工维护历史；`save` 超限仍拒绝。
@@ -42,7 +42,7 @@
 - 新常量 `CHECKED_HISTORY_LIMIT = 200000`。
 - `write_checked_list`：显式覆盖写入仍严格拒绝超限（`RepositoryError`，`/api/checked/save` 原样返回 503）。
 - `append_checked_list` 改为返回 `(merged, dropped)`：按到达顺序去重追加，已满则只接收能放下的新条目，其余计入 `dropped`；**不抛错、不淘汰已有记录**（不偷偷改变 `skip` 已有条目语义）。
-- `dropped>0` 时 `log.warning("checked history full workspace=... limit=... dropped=... count=...")`；`/api/checked/append` 响应增加 `dropped` / `full` 字段（原 `ok`/`count` 不变，旧调用方兼容）。
+- `dropped>0` 时 `log.warning("checked history full workspace=... limit=... dropped=... count=...")`；`/api/checked/append` 响应增加 `dropped` / `full` 字段（`full` 表示合并后历史已达上限，与本次是否丢弃无关；原 `ok`/`count` 不变，旧调用方兼容）。
 - 自动任务路径用 `record_checked_history(token, proxies)` 包裹：`append` 任何异常只 `log.error`，绝不把已经完成/发布的批次改判为 failed。
 
 ### 3. 失败自动退避重试（不再永久 paused）
@@ -54,6 +54,7 @@
   - 用户主动 `stopped`：仍置 `maintenance_paused=True`、`next_run_at=None`（人工停止语义不变），并清空失败计数。
   - 其它（如配置代次变化后的收尾）：沿用原有 `next_delay` 分支。
 - `save_auto_config`、手动 `run-now`（`start_auto_run(reason != 'schedule')`）清空失败计数；调度触发的重试保留计数以升级退避。
+- 用户已经点了“停止”后发生的异常收尾（`execute_auto_run` 的 except）按 `stopped` 处理：停在 `maintenance_paused=true`，不会被失败退避重新拉起；`failed` 分支只用于非用户停止的失败。
 - 启动迁移 `recover_failed_pause(record)`：`mark_interrupted_auto_runs()` 中对“`enabled` + continuous + `maintenance_paused` + `status=='failed'` + 不在运行”的旧记录清 paused 并排 `now+2` 的下一次执行，同时记录 warning；`status=='stopped'` 的人工停止不受影响。
 - 不自动暂停：持续性错误也会每 30 分钟重试并更新 error / last_summary，页面可见；不会再有“静默停摆 9 天”。
 

@@ -124,8 +124,8 @@ class PerformanceAPITest(workspace.WorkspaceTest):
                              ['http://192.0.2.1:80', 'http://192.0.2.2:80', 'http://192.0.2.3:80'],
                              '满额后只接收能放下的新条目，保留已有记录')
             again = self.request('/api/checked/append', {"proxies": ['http://192.0.2.3:80']})
-            self.assertFalse(again.get('full'), '已在历史里的重复条目不算 dropped')
-            self.assertEqual(again.get('dropped'), 0)
+            self.assertEqual(again.get('dropped'), 0, '已在历史里的重复条目不算 dropped')
+            self.assertTrue(again.get('full'), 'full 表示历史已达上限，与本次是否丢弃无关')
             with self.assertRaises(urllib.error.HTTPError) as error:
                 self.request('/api/checked/save', {"proxies": [f'http://192.0.2.{i}:80' for i in range(1, 5)]})
             self.assertEqual(error.exception.code, 503)

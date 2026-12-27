@@ -432,6 +432,30 @@ class CoordinatorRegression(unittest.TestCase):
         self.assertEqual(server.auto_failure_retry_seconds(99), 1800)
         self.assertEqual(server.auto_failure_retry_seconds("bad"), 60)
 
+    def test_stop_with_exception_stays_stopped_and_is_not_retried(self):
+        token = "stop_with_error"
+        cfg = self.config(enabled=True, detect_mode="force")
+        server.save_auto_config(token, cfg)
+        generation = server.load_auto_record(token)["state"].get("config_generation", 0)
+        stop = threading.Event()
+        stop.set()
+        runtime = {"run_id": "stop_error_run", "reason": "manual", "stop": stop, "results": [],
+                   "counts": [0, 0, 0], "done": 0, "total": 0, "started_at": time.time() - 1,
+                   "target_profile": "generic", "rounds": 2, "max_concurrent": 200,
+                   "detect_mode": "force", "repo_update_policy": "stable_only",
+                   "config_generation": generation, "stage": "detecting"}
+        server.auto_runtime[token] = runtime
+        with patch.object(server, "execute_maintenance_run", side_effect=RuntimeError("合成异常")):
+            server.execute_auto_run(token, cfg, "stop_error_run", "manual")
+        state = server.load_auto_record(token)["state"]
+        self.assertEqual(state["status"], "stopped", "用户已点停止时异常收尾仍按 stopped 处理")
+        self.assertTrue(state["maintenance_paused"], "停止后不能被失败退避重新拉起")
+        self.assertIn("RuntimeError", state.get("error") or "")
+        with patch.object(server, "start_auto_run", return_value=(True, "next")) as start:
+            server.scheduler_tick(now=time.time() + 3600)
+        self.assertNotIn(token, [call.args[0] for call in start.call_args_list],
+                         "已停止的失败会话不应被调度器再次启动")
+
     def test_startup_recovers_legacy_failed_pause_but_not_manual_stop(self):
         paused = "legacy_failed_paused"
         server.save_auto_config(paused, self.config(enabled=True, detect_mode="force"))

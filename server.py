@@ -1853,8 +1853,11 @@ def execute_auto_run(token, config, run_id, reason):
             }
         log.error("maintenance failed workspace=%s run=%s stage=%s error_type=%s",
                   hashlib.sha256(token.encode()).hexdigest()[:10], run_id, runtime.get("stage"), type(exc).__name__)
-        finalize_auto_run(token, runtime, "failed", error=(str(exc) if isinstance(exc, RepositoryError) else
-                          "维护失败（" + type(exc).__name__ + "），请检查状态和备份"))
+        # 用户已经点了“停止”时，异常收尾仍按 stopped 处理：停在暂停态，不能被失败退避重新拉起。
+        stop_requested = bool(runtime.get("stop") is not None and runtime["stop"].is_set())
+        finalize_auto_run(token, runtime, "stopped" if stop_requested else "failed",
+                          error=(str(exc) if isinstance(exc, RepositoryError) else
+                                 "维护失败（" + type(exc).__name__ + "），请检查状态和备份"))
     finally:
         try:
             repo_store(token).finish(run_id)
@@ -1965,6 +1968,7 @@ def _start_reserved_auto_run(token, reason):
             "finished_at": None,
             "next_run_at": compute_next_run(config, runtime["started_at"]) if config.get("enabled") else None,
             "error": None,
+            "detect_mode": config["detect_mode"],
         })
         save_auto_record(token, {"config": config, "state": state})
 
@@ -2540,7 +2544,8 @@ class Handler(SimpleHTTPRequestHandler):
                     self._json(400, {"error": "每次最多追加 1000 条历史"})
                     return
                 merged, dropped = append_checked_list(body.get("token", "default"), proxies)
-                self._json(200, {"ok": True, "count": len(merged), "dropped": dropped, "full": dropped > 0})
+                self._json(200, {"ok": True, "count": len(merged), "dropped": dropped,
+                                 "full": len(merged) >= CHECKED_HISTORY_LIMIT})
 
             elif self.path == "/api/stop":
                 sid = body.get("session_id", "")
