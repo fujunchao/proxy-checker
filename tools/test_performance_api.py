@@ -112,6 +112,26 @@ class PerformanceAPITest(workspace.WorkspaceTest):
         self.request('/api/checked/save', {"proxies": []})
         self.assertEqual(self.server.read_checked_list(workspace.FIXED), [])
 
+    def test_checked_append_full_degrades_while_explicit_save_still_rejects(self):
+        with patch.object(self.server, 'CHECKED_HISTORY_LIMIT', 3):
+            self.server.write_checked_list(workspace.FIXED, ['http://192.0.2.1:80', 'http://192.0.2.2:80'])
+            result = self.request('/api/checked/append', {"proxies": ['http://192.0.2.3:80', 'http://192.0.2.4:80']})
+            self.assertTrue(result.get('ok'), '满额追加不能报错')
+            self.assertEqual(result.get('count'), 3)
+            self.assertEqual(result.get('dropped'), 1)
+            self.assertTrue(result.get('full'))
+            self.assertEqual(self.server.read_checked_list(workspace.FIXED),
+                             ['http://192.0.2.1:80', 'http://192.0.2.2:80', 'http://192.0.2.3:80'],
+                             '满额后只接收能放下的新条目，保留已有记录')
+            again = self.request('/api/checked/append', {"proxies": ['http://192.0.2.3:80']})
+            self.assertEqual(again.get('dropped'), 0, '已在历史里的重复条目不算 dropped')
+            self.assertTrue(again.get('full'), 'full 表示历史已达上限，与本次是否丢弃无关')
+            with self.assertRaises(urllib.error.HTTPError) as error:
+                self.request('/api/checked/save', {"proxies": [f'http://192.0.2.{i}:80' for i in range(1, 5)]})
+            self.assertEqual(error.exception.code, 503)
+            self.assertEqual(len(self.server.read_checked_list(workspace.FIXED)), 3,
+                             '显式覆盖写入超限仍拒绝，不能截断或覆盖')
+
     def test_new_endpoints_require_auth(self):
         for route in ['/api/auto/results', '/api/checked/append']:
             with self.assertRaises(urllib.error.HTTPError) as error:
