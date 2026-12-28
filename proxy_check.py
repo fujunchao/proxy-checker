@@ -670,26 +670,35 @@ class ProxyCheckEngine:
         return bool(UPLINK_PROBE_ENABLED and self.config.uplink_probe and profile.uplink_probe)
 
     def _uplink_cost_gate_ok(self, result: RoundResult, profile: TargetProfile) -> Tuple[bool, str]:
-        """成本闸门（D5 加强版）：**先连通、再测速**。返回 (是否值得烧上行, 跳过原因)。
+        """成本闸门（D5 加强版）：**先证明这条线有用、再花 2MiB 测速**。返回 (是否值得烧上行, 跳过原因)。
 
-        为什么不能只看 service_reachable：真正决定这条线有没有用的是 required_probes（zcode 门禁）。
-        一条能开 z.ai 网页、却到不了 zcode.z.ai 的线路，在 summary 里必然 usable=False，
-        进不了仓库也进不了订阅——为它烧 2MiB 上行是纯浪费（宿主上行还要和网关共用）。
+        判据分两层，顺序即优先级：
+          1. 档位声明了 required_probes（zai 档是 zcode 门禁）时**只认门禁**。
+             门禁回答的是「这条线对本档业务入口到底通不通」，它才是 usable 的真判据；
+             service（z.ai 网页）是消费端站点，与 zcode.z.ai 业务入口会**各自独立地失败**
+             （网页偶发 ESA 挑战页、代理侧拦截、单轮被限速）。把它当前置条件会造成
+             「门禁通过、usable=True 却永远测不到读数」的假阴性，订阅侧 ?up_min= 只能按
+             「没测过」把这些可用线路丢掉（2026-12-28 生产实测 14 条缺读数线路里 9 条属此类：
+             svc=None/False 但 api 与 zcode 门禁都通、usable=True）。
+          2. 没有声明门禁的档位保持原口径：service_reachable 为真才测速，逐字不变。
+
         探针缺失（required 里的 key 在 result.aux 里根本没有）同样按「不通过」处理：
         这种情况该线路本来也不可能 valid。
 
         原因是给 checks_detail["uplink"]["reason"] 用的：
           - "uplink_disabled"：本档/本部署没启用测速（调用方应据此完全跳过，不写明细）；
-          - "not_reachable"：服务（z.ai 网页）都不通；
+          - "not_reachable"：未声明门禁的档位，服务都不通；
           - "aux_gate_failed"：required_probes 里有探针没通过。
         """
         if not self._uplink_active(profile):
             return False, "uplink_disabled"
+        if profile.required_probes:
+            for key in profile.required_probes:
+                if result.aux.get(key) is not True:
+                    return False, "aux_gate_failed"
+            return True, ""
         if result.service_reachable is not True:
             return False, "not_reachable"
-        for key in profile.required_probes:
-            if result.aux.get(key) is not True:
-                return False, "aux_gate_failed"
         return True, ""
 
     def _uplink_cache_get(self, proxy: str) -> Optional[int]:

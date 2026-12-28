@@ -5,7 +5,8 @@
   2) 门禁语义（D4）：快线通过 / 慢线否决 / measured==0 放行 / 非 zai 档不出现 uplink 键
   3) 每线路只测首轮（D2）：两轮只搬一次 body，第二轮 source="reuse"
   4) 进程内 TTL 缓存（D3）：TTL 内命中不搬 body；TTL=0 关闭缓存
-  5) 成本闸门（D5）：服务不可达的线路不烧 2MiB
+  5) 成本闸门（D5）：有门禁的档位只认门禁（service 不通但门禁通过仍要测速），
+     无门禁档位仍看 service_reachable；门禁不通过 / 已停止则一个字节都不发
   6) 公共结果透传：up_kbps / up_error（成功条目与失败条目都要有这两个键）
   7) 硬超时预算：启用测速后变大且 <=240，关闭时回到原值
   8) 方向验证：本地限速 HTTP CONNECT 代理（令牌桶，默认 200KB/s），
@@ -533,43 +534,75 @@ def test_ttl_cache() -> None:
 # ── 5. 成本闸门（D5）───────────────────────────────────────────────────────
 def test_cost_gate() -> None:
     section("5. 成本闸门（D5）")
-    engine = make_engine()
-    fake = FakeSession()
 
-    async def run() -> RoundResult:
-        async def service_dead(session: Any, result: RoundResult, profile: Any, proxy: Any,
-                               timeout: int, stop_event: Any = None) -> bool:
-            result.service_reachable = False
-            result.valid = False
-            result.error = "连接被拒绝"
-            return False
+    def run_case(*, service_ok: bool, aux_ok: Optional[bool]) -> Tuple[RoundResult, int]:
+        """aux_ok=None 表示门禁探针没有留下任何结论（探针缺失）。"""
+        engine = make_engine()
+        fake = FakeSession()
 
-        async def noop_aux(session: Any, result: RoundResult, profile: Any, proxy: Any,
-                           timeout: int, stop_event: Any = None) -> None:
-            return None
+        async def service(session: Any, result: RoundResult, profile: Any, proxy: Any,
+                          timeout: int, stop_event: Any = None) -> bool:
+            result.service_reachable = service_ok
+            if service_ok:
+                result.status_code = 200
+                result.cf_bypass = True
+                result.valid = True
+            else:
+                result.valid = False
+                result.error = "连接被拒绝"
+            return service_ok
+
+        async def aux(session: Any, result: RoundResult, profile: Any, proxy: Any,
+                      timeout: int, stop_event: Any = None) -> None:
+            if aux_ok is not None:
+                result.aux["zcode"] = aux_ok
 
         async def noop_api(session: Any, result: RoundResult, profile: Any, proxy: Any,
                            timeout: int) -> None:
-            return None
+            result.api_reachable = True
 
         async def noop_ip(session: Any, result: RoundResult, proxy: Any) -> None:
-            return None
+            result.ip = "1.2.3.4"
 
-        engine._probe_service_async = service_dead  # type: ignore[method-assign]
-        engine._probe_aux_async = noop_aux  # type: ignore[method-assign]
+        engine._probe_service_async = service  # type: ignore[method-assign]
+        engine._probe_aux_async = aux  # type: ignore[method-assign]
         engine._probe_api_async = noop_api  # type: ignore[method-assign]
         engine._probe_ip_async = noop_ip  # type: ignore[method-assign]
-        return await engine.check_once_async("http://127.0.0.1:9", ZAI, fake, None, 5)
 
-    result = asyncio.run(run())
-    check("服务不可达 → 完全不搬 body", fake.calls == 0, fake.calls)
-    check("服务不可达 → up_kbps 为 None", result.up_kbps is None)
-    check("服务不可达 → 只记「跳过 + 原因」，不记任何读数",
-          result.checks_detail.get("uplink", {}).get("skipped") is True
-          and result.checks_detail["uplink"].get("reason") == "not_reachable"
-          and "kbps" not in result.checks_detail["uplink"],
-          result.checks_detail.get("uplink"))
-    check("服务不可达 → up_error 说明跳过原因", result.up_error == "not_reachable", result.up_error)
+        async def go() -> RoundResult:
+            return await engine.check_once_async("http://127.0.0.1:9", ZAI, fake, None, 5)
+
+        return asyncio.run(go()), fake.calls
+
+    # 5.1 门禁通过、但 z.ai 网页不通：这条线对 ZCode 入口是可用的（usable=True），
+    # 必须照常测速。旧实现把它当前置条件挡在测速外，订阅 ?up_min= 只能当「没测过」丢掉。
+    result_svc, calls_svc = run_case(service_ok=False, aux_ok=True)
+    check("门禁通过但网页不通 → 仍然测速（不产生假阴性）",
+          calls_svc == 1 and result_svc.up_kbps is not None,
+          (calls_svc, result_svc.up_kbps, result_svc.up_error))
+    check("门禁通过但网页不通 → 不写「跳过」明细",
+          "uplink" in result_svc.checks_detail
+          and result_svc.checks_detail["uplink"].get("skipped") is not True,
+          result_svc.checks_detail.get("uplink"))
+
+    # 5.2 门禁不通过：一个字节都不发。
+    result_fail, calls_fail = run_case(service_ok=True, aux_ok=False)
+    check("门禁不通过 → 完全不搬 body", calls_fail == 0, calls_fail)
+    check("门禁不通过 → up_kbps 为 None", result_fail.up_kbps is None)
+    check("门禁不通过 → 只记「跳过 + 原因」，不记任何读数",
+          result_fail.checks_detail.get("uplink", {}).get("skipped") is True
+          and result_fail.checks_detail["uplink"].get("reason") == "aux_gate_failed"
+          and "kbps" not in result_fail.checks_detail["uplink"],
+          result_fail.checks_detail.get("uplink"))
+    check("门禁不通过 → up_error 说明跳过原因", result_fail.up_error == "aux_gate_failed",
+          result_fail.up_error)
+
+    # 5.3 门禁探针完全没有结论（缺失）同样按不通过处理：这种线路本来也不可能 valid。
+    result_missing, calls_missing = run_case(service_ok=True, aux_ok=None)
+    check("门禁探针缺失 → 不测速且记 aux_gate_failed",
+          calls_missing == 0
+          and result_missing.checks_detail.get("uplink", {}).get("reason") == "aux_gate_failed",
+          (calls_missing, result_missing.checks_detail.get("uplink")))
 
     stopped = make_engine()
     fake_stop = FakeSession()
